@@ -7,8 +7,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import com.example.jammer.ui.theme.JammerTheme
 
@@ -21,17 +19,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             JammerTheme {
-                val state by viewModel.uiState.collectAsState()
-
                 Surface(modifier = Modifier.fillMaxSize()) {
                     DashboardScreen(
-                        isUsbConnected = state.isUsbConnected,
-                        usbStatusText = state.usbStatusText,
-                        blockedMac = state.blockedMac,
-                        devices = state.devices,
-                        onToggleUsb = { viewModel.toggleUsb(this) },
-                        onBlockDevice = { mac -> viewModel.blockDevice(mac) },
-                        onUnblockDevice = { viewModel.unblockDevice() }
+                        viewModel = viewModel,
+                        onToggleUsb = { viewModel.toggleUsbConnection() }
                     )
                 }
             }
