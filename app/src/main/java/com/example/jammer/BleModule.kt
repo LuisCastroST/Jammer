@@ -39,8 +39,10 @@ object BleParser {
         if (!line.startsWith("DEV|")) return null
         val parts = line.split("|")
         if (parts.size < 6) return null
+        val mac = parts[1].trim()
+        if (mac.isEmpty()) return null
         return BleDeviceUi(
-            mac = parts[1].trim(),
+            mac = mac,
             name = parts[2].trim().ifEmpty { "Desconocido" },
             rssi = parts[3].trim().toIntOrNull() ?: -100,
             addrType = parts[4].trim(),
@@ -55,7 +57,7 @@ object BleParser {
             line.startsWith("STATE|BLOCKED|") ->
                 line.removePrefix("STATE|BLOCKED|").trim().ifEmpty { null }
             line == "STATE|SCAN" -> null
-            else -> currentBlocked.takeIf { false }
+            else -> currentBlocked
         }
     }
 }
@@ -102,7 +104,7 @@ fun BleScanPanel(
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { selectedDevice = device }
+                        .clickable { selectedDevice = if (selectedDevice?.mac == device.mac) null else device }
                 ) {
                     Row(
                         modifier = Modifier

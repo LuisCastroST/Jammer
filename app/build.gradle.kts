@@ -5,9 +5,8 @@ plugins {
 
 android {
     namespace = "com.example.jammer"
-    compileSdk {
-        version = release(37)
-    }
+    // TODO [USB]: Verificar si el SDK 37 está instalado en Android Studio; usar `compileSdk = 37` si `release(...)` no resuelve
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.example.jammer"
@@ -21,15 +20,15 @@ android {
 
     buildTypes {
         release {
-            optimization {
-                enable = false
-            }
+            isMinifyEnabled = false
         }
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
+
     buildFeatures {
         compose = true
     }
@@ -44,6 +43,11 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.6")
+
+    // TODO [USB]: Requiere `maven { url = uri("https://jitpack.io") }` en `settings.gradle.kts`
+    implementation("com.github.mik3y:usb-serial-for-android:3.7.3")
+
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
@@ -51,6 +55,4 @@ dependencies {
     androidTestImplementation(libs.androidx.junit)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
-    implementation("com.github.mik3y:usb-serial-for-android:3.7.3")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.6")
 }

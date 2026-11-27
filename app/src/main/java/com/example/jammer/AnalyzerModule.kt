@@ -29,8 +29,9 @@ object AnalyzerParser {
         if (!line.startsWith("ANALYZER|")) return null
         val parsed = line.removePrefix("ANALYZER|")
             .split(",")
-            .mapNotNull { it.trim().toIntOrNull() }
+            .mapNotNull { it.trim().toIntOrNull()?.coerceAtLeast(0) }
         return if (parsed.size == 128) parsed else null
+
     }
 }
 
@@ -70,6 +71,11 @@ fun AnalyzerPanel(
                 Text("Detener")
             }
         }
+
+        Text(
+            text = if (state.isActive) "Estado: ACTIVO" else "Estado: DETENIDO",
+            style = MaterialTheme.typography.labelMedium
+        )
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp)) {

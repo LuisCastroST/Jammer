@@ -37,7 +37,12 @@ object BlackoutParser {
     fun parseStateLine(line: String, current: BlackoutUiState): BlackoutUiState? {
         if (!line.startsWith("STATE|BLACKOUT|")) return null
         val parts = line.split("|")
-        val isActive = parts.getOrNull(2)?.trim() == "ON"
+        val stateToken = parts.getOrNull(2)?.trim()
+        val isActive = when (stateToken) {
+            "ON", "ACTIVE" -> true
+            "OFF", "INACTIVE" -> false
+            else -> return null
+        }
         val protoWire = parts.getOrNull(3)?.trim()
         val matchedProto = BlackoutProtocol.entries.firstOrNull { it.wireName == protoWire }
         return current.copy(
