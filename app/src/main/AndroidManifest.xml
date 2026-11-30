@@ -1,11 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-
-    <!-- TODO [USB]: Activar/mantener si el dispositivo requiere soporte USB Host (OTG) -->
-    <uses-feature
-        android:name="android.hardware.usb.host"
-        android:required="false" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:allowBackup="true"
@@ -15,7 +11,10 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Jammer">
+        android:theme="@style/Theme.Jammer"
+        android:usesCleartextTraffic="true">
+        <!-- TODO [HTTP]: `usesCleartextTraffic="true"` permite `http://` sin TLS hacia el ESP8266;  -->
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -27,17 +26,6 @@
 
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-
-            <!-- TODO [USB]: Opcional - descomentar y crear res/xml/device_filter.xml
-                 si se desea abrir/notificar al conectar el ESP32 por USB -->
-            <!--
-            <intent-filter>
-                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
-            </intent-filter>
-            <meta-data
-                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
-                android:resource="@xml/device_filter" />
-            -->
         </activity>
     </application>
 

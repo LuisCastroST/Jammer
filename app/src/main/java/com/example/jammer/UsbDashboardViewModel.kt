@@ -1,10 +1,15 @@
 package com.example.jammer
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 enum class AppMode(val wireName: String, val label: String) {
     BLE_SCAN("BLE_SCAN", "BLE Scan"),
@@ -19,8 +24,9 @@ enum class AppMode(val wireName: String, val label: String) {
 }
 
 data class UsbUiState(
-    val isUsbConnected: Boolean = false,
-    val usbStatusText: String = "Desconectado",
+    val isConnected: Boolean = false,
+    val statusText: String = "Listo (HTTP)",
+    val lastError: String? = null,
     val blockedMac: String? = null,
     val foundDevices: List<BleDeviceUi> = emptyList(),
     val activeMode: AppMode = AppMode.BLE_SCAN,
@@ -36,7 +42,9 @@ data class UsbUiState(
     val availableModes: List<AppMode> = AppMode.entries
 )
 
-class UsbDashboardViewModel : ViewModel() {
+class UsbDashboardViewModel(
+    private val httpClient: JammerHttpClient = JammerHttpClient()
+) : ViewModel() {
 
     private val _uiState = MutableStateFlow(UsbUiState())
     val uiState: StateFlow<UsbUiState> = _uiState.asStateFlow()
@@ -45,24 +53,32 @@ class UsbDashboardViewModel : ViewModel() {
     private val bleScanDevicesMap = linkedMapOf<String, BleScanDeviceUi>()
     private val wifiScanNetworksMap = linkedMapOf<String, WifiScanNetworkUi>()
 
-    private val usbSerialManager = UsbSerialManager(
-        onLineReceived = { rawLine ->
-            onSerialLineReceived(rawLine)
-        }
-    )
+    private var analyzerPollJob: Job? = null
 
-    fun toggleUsbConnection() {
-        val nextConnected = !_uiState.value.isUsbConnected
-        if (!nextConnected) {
-            usbSerialManager.closePort()
-        }
-        // TODO [USB]: Cuando se conecte el puerto real desde MainActivity / UsbSerialManager,
-        // actualizar isUsbConnected y usbStatusText según el resultado real de apertura.
-        _uiState.update {
-            it.copy(
-                isUsbConnected = nextConnected,
-                usbStatusText = if (nextConnected) "Conectado" else "Desconectado"
-            )
+    fun refreshStatus() {
+        viewModelScope.launch {
+            httpClient.get(HttpConfig.PATH_STATUS)
+                .onSuccess { body ->
+                    val estado = body.substringAfter("\"estado\":\"", "")
+                        .substringBefore("\"", "")
+                        .ifEmpty { "CONECTADO" }
+                    _uiState.update {
+                        it.copy(
+                            isConnected = true,
+                            statusText = "ESP32: $estado",
+                            lastError = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isConnected = false,
+                            statusText = "Sin conexión HTTP",
+                            lastError = err.message
+                        )
+                    }
+                }
         }
     }
 
@@ -82,14 +98,37 @@ class UsbDashboardViewModel : ViewModel() {
                 analyzer = it.analyzer.copy(isActive = true)
             )
         }
-        sendSerialLine("MODE:ANALYZER")
+        sendRequest(HttpConfig.PATH_ANALYZER_START) {
+            startAnalyzerPolling()
+        }
     }
 
     fun stopAnalyzer() {
+        analyzerPollJob?.cancel()
+        analyzerPollJob = null
         _uiState.update {
             it.copy(analyzer = it.analyzer.copy(isActive = false))
         }
-        sendSerialLine("STOP")
+        sendRequest(HttpConfig.PATH_STOP)
+    }
+
+    private fun startAnalyzerPolling() {
+        analyzerPollJob?.cancel()
+        analyzerPollJob = viewModelScope.launch {
+            while (isActive && _uiState.value.analyzer.isActive) {
+                httpClient.get(HttpConfig.PATH_ANALYZER_DATA)
+                    .onSuccess { body ->
+                        markConnected()
+                        body.lineSequence().forEach { line ->
+                            processIncomingLine(line)
+                        }
+                    }
+                    .onFailure { err ->
+                        markError(err.message)
+                    }
+                delay(250L)
+            }
+        }
     }
 
     // --- BLACKOUT ---
@@ -97,7 +136,10 @@ class UsbDashboardViewModel : ViewModel() {
         val current = _uiState.value.blackout
         _uiState.update { it.copy(blackout = current.copy(protocol = protocol)) }
         if (current.isActive) {
-            sendSerialLine("BLACKOUT|ON|${protocol.wireName}")
+            sendRequest(
+                path = HttpConfig.PATH_BLACKOUT_START,
+                queryParams = mapOf("protocol" to protocol.wireName)
+            )
         }
     }
 
@@ -109,26 +151,29 @@ class UsbDashboardViewModel : ViewModel() {
                 blackout = it.blackout.copy(isActive = true)
             )
         }
-        sendSerialLine("BLACKOUT|ON|${proto.wireName}")
+        sendRequest(
+            path = HttpConfig.PATH_BLACKOUT_START,
+            queryParams = mapOf("protocol" to proto.wireName)
+        )
     }
 
     fun stopBlackout() {
         _uiState.update {
             it.copy(blackout = it.blackout.copy(isActive = false))
         }
-        sendSerialLine("BLACKOUT|OFF")
+        sendRequest(HttpConfig.PATH_STOP)
     }
 
     // --- BLE LEGACY MAC BLOCK ---
     fun blockDevice(mac: String) {
-        sendSerialLine("BLOCK:$mac")
+        _uiState.update { it.copy(blockedMac = mac) }
     }
 
     fun unblockDevice() {
-        sendSerialLine("UNBLOCK")
+        _uiState.update { it.copy(blockedMac = null) }
     }
 
-    // --- BLE SCAN ---
+    // --- BLE SCAN (Experimental en ESP8266-MOD) ---
     fun startBleScan() {
         bleScanDevicesMap.clear()
         _uiState.update {
@@ -141,7 +186,36 @@ class UsbDashboardViewModel : ViewModel() {
                 )
             )
         }
-        sendSerialLine("BLESCAN|START")
+        processIncomingLine("STATE|BLESCAN|SCANNING")
+
+        viewModelScope.launch {
+            httpClient.get(HttpConfig.PATH_BLE_SCAN, longTimeout = true)
+                .onSuccess { body ->
+                    markConnected()
+                    body.lineSequence().forEach { line ->
+                        processIncomingLine(line)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            bleScan = it.bleScan.copy(
+                                isScanning = false,
+                                isScanComplete = true
+                            )
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    markError(err.message)
+                    _uiState.update {
+                        it.copy(
+                            bleScan = it.bleScan.copy(
+                                isScanning = false,
+                                isScanComplete = false
+                            )
+                        )
+                    }
+                }
+        }
     }
 
     fun clearBleScanResults() {
@@ -169,7 +243,7 @@ class UsbDashboardViewModel : ViewModel() {
                         )
                     )
                 }
-                sendSerialLine("BLESCAN|STOP")
+                sendRequest(HttpConfig.PATH_STOP)
             }
 
             AppMode.WIFI_SCAN -> if (_uiState.value.wifiScan.isScanning) {
@@ -181,7 +255,6 @@ class UsbDashboardViewModel : ViewModel() {
                         )
                     )
                 }
-                sendSerialLine("WIFISCAN|STOP")
             }
 
             AppMode.JAMMER -> if (_uiState.value.jammer.isActive) stopJammer()
@@ -192,7 +265,7 @@ class UsbDashboardViewModel : ViewModel() {
         }
     }
 
-    // --- WIFI SCAN ---
+    // --- WIFI SCAN (Experimental en ESP8266-MOD) ---
     fun startWifiScan() {
         wifiScanNetworksMap.clear()
         _uiState.update {
@@ -205,7 +278,39 @@ class UsbDashboardViewModel : ViewModel() {
                 )
             )
         }
-        sendSerialLine("WIFISCAN|START")
+
+        viewModelScope.launch {
+            httpClient.get(HttpConfig.PATH_WIFI_SCAN, longTimeout = true)
+                .onSuccess { jsonBody ->
+                    markConnected()
+                    val parsed = parseWifiJsonArray(jsonBody)
+                    wifiScanNetworksMap.clear()
+                    parsed.forEach { net ->
+                        wifiScanNetworksMap[net.bssid] = net
+                    }
+                    val sorted = wifiScanNetworksMap.values.sortedByDescending { it.rssi }
+                    _uiState.update {
+                        it.copy(
+                            wifiScan = it.wifiScan.copy(
+                                isScanning = false,
+                                isScanComplete = true,
+                                networks = sorted
+                            )
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    markError(err.message)
+                    _uiState.update {
+                        it.copy(
+                            wifiScan = it.wifiScan.copy(
+                                isScanning = false,
+                                isScanComplete = false
+                            )
+                        )
+                    }
+                }
+        }
     }
 
     fun clearWifiScanResults() {
@@ -220,24 +325,21 @@ class UsbDashboardViewModel : ViewModel() {
         }
     }
 
-    // --- JAMMER (WLAN 1-14) ---
+    // --- JAMMER ---
     fun setJammerChannel(channel: Int) {
         val clamped = channel.coerceIn(1, 14)
         val current = _uiState.value.jammer
         _uiState.update { it.copy(jammer = current.copy(channel = clamped)) }
-        sendSerialLine("JAMMER|CH|$clamped")
     }
 
     fun selectJammerDataRate(dataRate: JammerDataRate) {
         val current = _uiState.value.jammer
         _uiState.update { it.copy(jammer = current.copy(dataRate = dataRate)) }
-        sendSerialLine("JAMMER|RATE|${dataRate.wireName}")
     }
 
     fun selectJammerPaLevel(paLevel: JammerPaLevel) {
         val current = _uiState.value.jammer
         _uiState.update { it.copy(jammer = current.copy(paLevel = paLevel)) }
-        sendSerialLine("JAMMER|PA|${paLevel.wireName}")
     }
 
     fun startJammer() {
@@ -248,23 +350,20 @@ class UsbDashboardViewModel : ViewModel() {
                 jammer = j.copy(isActive = true)
             )
         }
-        sendSerialLine("JAMMER|ON|${j.channel}|${j.dataRate.wireName}|${j.paLevel.wireName}")
+        sendRequest(HttpConfig.PATH_JAMMER_START)
     }
 
     fun stopJammer() {
         _uiState.update {
             it.copy(jammer = it.jammer.copy(isActive = false))
         }
-        sendSerialLine("JAMMER|OFF")
+        sendRequest(HttpConfig.PATH_JAMMER_STOP)
     }
 
     // --- BLE JAMMER ---
     fun selectBleJammerTarget(target: BleJammerTarget) {
         val current = _uiState.value.bleJammer
         _uiState.update { it.copy(bleJammer = current.copy(target = target)) }
-        if (current.isActive) {
-            sendSerialLine("BLEJAMMER|ON|${target.wireName}")
-        }
     }
 
     fun startBleJammer() {
@@ -272,20 +371,20 @@ class UsbDashboardViewModel : ViewModel() {
         _uiState.update {
             it.copy(
                 activeMode = AppMode.BLE_JAMMER,
-                bleJammer = it.bleJammer.copy(isActive = true)
+                bleJammer = it.bleJammer.copy(isActive = true, target = target)
             )
         }
-        sendSerialLine("BLEJAMMER|ON|${target.wireName}")
+        sendRequest(HttpConfig.PATH_BLE_JAMMER_START)
     }
 
     fun stopBleJammer() {
         _uiState.update {
             it.copy(bleJammer = it.bleJammer.copy(isActive = false))
         }
-        sendSerialLine("BLEJAMMER|OFF")
+        sendRequest(HttpConfig.PATH_STOP)
     }
 
-    // --- SCANNER  ---
+    // --- SCANNER ---
     fun startScanner() {
         _uiState.update {
             it.copy(
@@ -293,14 +392,14 @@ class UsbDashboardViewModel : ViewModel() {
                 scanner = it.scanner.copy(isScanning = true)
             )
         }
-        sendSerialLine("SCANNER|START")
+        sendRequest(HttpConfig.PATH_ANALYZER_START)
     }
 
     fun stopScanner() {
         _uiState.update {
             it.copy(scanner = it.scanner.copy(isScanning = false))
         }
-        sendSerialLine("SCANNER|STOP")
+        sendRequest(HttpConfig.PATH_STOP)
     }
 
     fun clearScannerHistory() {
@@ -315,7 +414,7 @@ class UsbDashboardViewModel : ViewModel() {
         }
     }
 
-    // --- SOUR APPLE ---
+    // --- SOUR APPLE (Ruta expuesta sin lógica en ESP32 actual) ---
     fun startSourApple() {
         _uiState.update {
             it.copy(
@@ -323,14 +422,14 @@ class UsbDashboardViewModel : ViewModel() {
                 sourApple = it.sourApple.copy(isActive = true)
             )
         }
-        sendSerialLine("SOURAPPLE|ON")
+        sendRequest(HttpConfig.PATH_SOUR_APPLE_START)
     }
 
     fun stopSourApple() {
         _uiState.update {
             it.copy(sourApple = it.sourApple.copy(isActive = false))
         }
-        sendSerialLine("SOURAPPLE|OFF")
+        sendRequest(HttpConfig.PATH_STOP)
     }
 
     fun clearSourAppleLogs() {
@@ -339,17 +438,15 @@ class UsbDashboardViewModel : ViewModel() {
         }
     }
 
-    // --- SPOOFER ---
+    // --- SPOOFER (Ruta expuesta sin lógica en ESP32 actual) ---
     fun selectSpooferDevice(device: SpooferDeviceType) {
         val current = _uiState.value.spoofer
         _uiState.update { it.copy(spoofer = current.copy(deviceType = device)) }
-        sendSerialLine("SPOOFER|DEV|${device.id}")
     }
 
     fun selectSpooferAdvType(advType: SpooferAdvType) {
         val current = _uiState.value.spoofer
         _uiState.update { it.copy(spoofer = current.copy(advType = advType)) }
-        sendSerialLine("SPOOFER|ADV|${advType.wireName}")
     }
 
     fun startSpoofer() {
@@ -360,17 +457,17 @@ class UsbDashboardViewModel : ViewModel() {
                 spoofer = s.copy(isActive = true)
             )
         }
-        sendSerialLine("SPOOFER|ON|${s.deviceType.id}|${s.advType.wireName}")
+        sendRequest(HttpConfig.PATH_SPOOFER_START)
     }
 
     fun stopSpoofer() {
         _uiState.update {
             it.copy(spoofer = it.spoofer.copy(isActive = false))
         }
-        sendSerialLine("SPOOFER|OFF")
+        sendRequest(HttpConfig.PATH_STOP)
     }
 
-    fun onSerialLineReceived(rawLine: String) {
+    fun processIncomingLine(rawLine: String) {
         val line = rawLine.trim()
         if (line.isEmpty()) return
 
@@ -462,13 +559,61 @@ class UsbDashboardViewModel : ViewModel() {
         }
     }
 
-    private fun sendSerialLine(command: String) {
-        if (!_uiState.value.isUsbConnected) return
-        usbSerialManager.sendCommand(command)
+    private fun sendRequest(
+        path: String,
+        queryParams: Map<String, String> = emptyMap(),
+        longTimeout: Boolean = false,
+        onSuccess: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            httpClient.get(path, queryParams, longTimeout)
+                .onSuccess { body ->
+                    markConnected()
+                    onSuccess(body)
+                }
+                .onFailure { err ->
+                    markError(err.message)
+                }
+        }
+    }
+
+    private fun parseWifiJsonArray(rawJson: String): List<WifiScanNetworkUi> {
+        val entryRegex = Regex("""\{\s*"ssid"\s*:\s*"([^"]*)"\s*,\s*"rssi"\s*:\s*(-?\d+)\s*}""")
+        return entryRegex.findAll(rawJson).mapIndexed { idx, match ->
+            val ssid = match.groupValues[1].ifBlank { "<Oculta>" }
+            val rssi = match.groupValues[2].toIntOrNull() ?: -100
+            WifiScanNetworkUi(
+                ssid = ssid,
+                bssid = "WIFI_${idx}_$ssid",
+                rssi = rssi,
+                channel = 0
+            )
+        }.toList()
+    }
+
+    private fun markConnected() {
+        _uiState.update {
+            it.copy(
+                isConnected = true,
+                statusText = "Conectado (${HttpConfig.BASE_URL})",
+                lastError = null
+            )
+        }
+    }
+
+    private fun markError(message: String?) {
+        _uiState.update {
+            it.copy(
+                isConnected = false,
+                statusText = "Error de red",
+                lastError = message ?: "Error HTTP"
+            )
+        }
     }
 
     override fun onCleared() {
-        usbSerialManager.closePort()
+        analyzerPollJob?.cancel()
+        httpClient.close()
         super.onCleared()
     }
 }
