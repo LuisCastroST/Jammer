@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -24,12 +24,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import org.json.JSONArray
 
+/**
+ * El firmware (servrt.ino) solo entrega ssid y rssi en /api/wifiscan.
+ * No existe bssid ni channel en la respuesta, por lo que el modelo
+ * se ajusta a lo que realmente envía el ESP.
+ */
 data class WifiScanNetworkUi(
-    val bssid: String,
     val ssid: String,
-    val rssi: Int,
-    val channel: Int
+    val rssi: Int
 )
 
 data class WifiScanUiState(
@@ -38,36 +42,31 @@ data class WifiScanUiState(
     val networks: List<WifiScanNetworkUi> = emptyList()
 )
 
+/**
+ * /api/wifiscan responde una sola vez con un JSON completo, por ejemplo:
+ * [{"ssid":"red1","rssi":-45},{"ssid":"red2","rssi":-60}]
+ * No hay streaming por líneas ni mensajes STATE|WIFISCAN|..., así que
+ * isScanning / isScanComplete los debe manejar quien hace la petición HTTP
+ * (true antes de llamar, false + networks al recibir la respuesta).
+ */
 object WifiScanParser {
-    fun parseStateLine(line: String, current: WifiScanUiState): WifiScanUiState? {
-        return when (line.trim()) {
-            "STATE|WIFISCAN|SCANNING" -> current.copy(
-                isScanning = true,
-                isScanComplete = false
-            )
-            "STATE|WIFISCAN|COMPLETE" -> current.copy(
-                isScanning = false,
-                isScanComplete = true
-            )
-            else -> null
-        }
-    }
+    fun parseWifiScanJson(json: String): List<WifiScanNetworkUi>? {
+        val trimmed = json.trim()
+        if (trimmed.isEmpty()) return null
 
-    fun parseNetworkLine(line: String): WifiScanNetworkUi? {
-        if (!line.startsWith("WIFISCAN_NET|")) return null
-        val parts = line.split("|")
-        if (parts.size < 5) return null
-        val bssid = parts[1].trim()
-        if (bssid.isEmpty()) return null
-        val ssid = parts[2].trim().ifEmpty { "<Hidden SSID>" }
-        val rssi = parts[3].trim().toIntOrNull() ?: -100
-        val channel = parts[4].trim().toIntOrNull() ?: 0
-        return WifiScanNetworkUi(
-            bssid = bssid,
-            ssid = ssid,
-            rssi = rssi,
-            channel = channel
-        )
+        return try {
+            val array = JSONArray(trimmed)
+            buildList(array.length()) {
+                for (i in 0 until array.length()) {
+                    val obj = array.optJSONObject(i) ?: continue
+                    val ssid = obj.optString("ssid").ifEmpty { "<Hidden SSID>" }
+                    val rssi = if (obj.has("rssi")) obj.optInt("rssi", -100) else -100
+                    add(WifiScanNetworkUi(ssid = ssid, rssi = rssi))
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }
     }
 }
 
@@ -78,7 +77,7 @@ fun WifiScanPanel(
     onClearResults: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var selectedNetwork by remember { mutableStateOf<WifiScanNetworkUi?>(null) }
+    var selectedIndex by remember { mutableStateOf<Int?>(null) }
 
     Column(
         modifier = modifier
@@ -106,7 +105,7 @@ fun WifiScanPanel(
         ) {
             Button(
                 onClick = {
-                    selectedNetwork = null
+                    selectedIndex = null
                     onStartScan()
                 },
                 enabled = !state.isScanning,
@@ -116,7 +115,7 @@ fun WifiScanPanel(
             }
             OutlinedButton(
                 onClick = {
-                    selectedNetwork = null
+                    selectedIndex = null
                     onClearResults()
                 },
                 enabled = !state.isScanning && state.networks.isNotEmpty(),
@@ -143,13 +142,13 @@ fun WifiScanPanel(
                 .fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            items(state.networks, key = { it.bssid }) { net ->
-                val isSelected = selectedNetwork?.bssid == net.bssid
+            itemsIndexed(state.networks) { index, net ->
+                val isSelected = selectedIndex == index
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
-                            selectedNetwork = if (isSelected) null else net
+                            selectedIndex = if (isSelected) null else index
                         }
                 ) {
                     Row(
@@ -161,7 +160,7 @@ fun WifiScanPanel(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(net.ssid, style = MaterialTheme.typography.titleSmall)
-                            Text("CH ${net.channel} | RSSI: ${net.rssi} dBm | ${net.bssid}")
+                            Text("RSSI: ${net.rssi} dBm")
                         }
                         Text(
                             text = if (isSelected) "Ocultar" else "Detalles",
@@ -172,14 +171,12 @@ fun WifiScanPanel(
             }
         }
 
-        val activeSelectedNetwork = selectedNetwork?.let { sel ->
-            state.networks.find { it.bssid == sel.bssid } ?: sel
-        }
+        val activeSelectedNetwork = selectedIndex?.let { idx -> state.networks.getOrNull(idx) }
 
         activeSelectedNetwork?.let { net ->
             WifiScanDetailsCard(
                 network = net,
-                onClose = { selectedNetwork = null }
+                onClose = { selectedIndex = null }
             )
         }
     }
@@ -207,9 +204,7 @@ private fun WifiScanDetailsCard(
             }
             Spacer(modifier = Modifier.height(2.dp))
             Text("SSID: ${network.ssid}")
-            Text("BSSID: ${network.bssid}")
             Text("RSSI: ${network.rssi} dBm")
-            Text("Channel: ${network.channel}")
         }
     }
 }

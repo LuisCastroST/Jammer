@@ -18,4 +18,8 @@ object HttpConfig {
     const val PATH_SOUR_APPLE_START = "/api/sourapple/start"
     const val PATH_STOP = "/api/stop"
     const val PATH_STATUS = "/api/status"
+
+    const val PATH_SCANNER_START = "/api/scanner/start"
+
+    const val PATH_SCANNER_DATA = "/api/scanner/data"
 }

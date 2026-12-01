@@ -51,9 +51,9 @@ class UsbDashboardViewModel(
 
     private val devicesMap = linkedMapOf<String, BleDeviceUi>()
     private val bleScanDevicesMap = linkedMapOf<String, BleScanDeviceUi>()
-    private val wifiScanNetworksMap = linkedMapOf<String, WifiScanNetworkUi>()
 
     private var analyzerPollJob: Job? = null
+    private var scannerPollJob: Job? = null
 
     fun refreshStatus() {
         viewModelScope.launch {
@@ -173,7 +173,7 @@ class UsbDashboardViewModel(
         _uiState.update { it.copy(blockedMac = null) }
     }
 
-    // --- BLE SCAN (Experimental en ESP8266-MOD) ---
+    // --- BLE SCAN ---
     fun startBleScan() {
         bleScanDevicesMap.clear()
         _uiState.update {
@@ -265,9 +265,8 @@ class UsbDashboardViewModel(
         }
     }
 
-    // --- WIFI SCAN (Experimental en ESP8266-MOD) ---
+    // --- WIFI SCAN ---
     fun startWifiScan() {
-        wifiScanNetworksMap.clear()
         _uiState.update {
             it.copy(
                 activeMode = AppMode.WIFI_SCAN,
@@ -283,12 +282,8 @@ class UsbDashboardViewModel(
             httpClient.get(HttpConfig.PATH_WIFI_SCAN, longTimeout = true)
                 .onSuccess { jsonBody ->
                     markConnected()
-                    val parsed = parseWifiJsonArray(jsonBody)
-                    wifiScanNetworksMap.clear()
-                    parsed.forEach { net ->
-                        wifiScanNetworksMap[net.bssid] = net
-                    }
-                    val sorted = wifiScanNetworksMap.values.sortedByDescending { it.rssi }
+                    val parsed = WifiScanParser.parseWifiScanJson(jsonBody).orEmpty()
+                    val sorted = parsed.sortedByDescending { it.rssi }
                     _uiState.update {
                         it.copy(
                             wifiScan = it.wifiScan.copy(
@@ -314,7 +309,6 @@ class UsbDashboardViewModel(
     }
 
     fun clearWifiScanResults() {
-        wifiScanNetworksMap.clear()
         _uiState.update {
             it.copy(
                 wifiScan = it.wifiScan.copy(
@@ -327,7 +321,7 @@ class UsbDashboardViewModel(
 
     // --- JAMMER ---
     fun setJammerChannel(channel: Int) {
-        val clamped = channel.coerceIn(1, 14)
+        val clamped = channel.coerceIn(0, 14)        // ★ ahora 0..14
         val current = _uiState.value.jammer
         _uiState.update { it.copy(jammer = current.copy(channel = clamped)) }
     }
@@ -350,7 +344,13 @@ class UsbDashboardViewModel(
                 jammer = j.copy(isActive = true)
             )
         }
-        sendRequest(HttpConfig.PATH_JAMMER_START)
+        // ★ ahora se mandan los parámetros al firmware
+        val params = mapOf(
+            "ch" to j.channel.toString(),
+            "dr" to j.dataRate.wireName,
+            "pa" to j.paLevel.wireName
+        )
+        sendRequest(HttpConfig.PATH_JAMMER_START, queryParams = params)
     }
 
     fun stopJammer() {
@@ -392,14 +392,37 @@ class UsbDashboardViewModel(
                 scanner = it.scanner.copy(isScanning = true)
             )
         }
-        sendRequest(HttpConfig.PATH_ANALYZER_START)
+        sendRequest(HttpConfig.PATH_SCANNER_START) {
+            startScannerPolling()
+        }
     }
 
     fun stopScanner() {
+        scannerPollJob?.cancel()
+        scannerPollJob = null
         _uiState.update {
             it.copy(scanner = it.scanner.copy(isScanning = false))
         }
         sendRequest(HttpConfig.PATH_STOP)
+    }
+
+    private fun startScannerPolling() {
+        scannerPollJob?.cancel()
+        scannerPollJob = viewModelScope.launch {
+            while (isActive && _uiState.value.scanner.isScanning) {
+                httpClient.get(HttpConfig.PATH_SCANNER_DATA)
+                    .onSuccess { body ->
+                        markConnected()
+                        body.lineSequence().forEach { line ->
+                            processIncomingLine(line)
+                        }
+                    }
+                    .onFailure { err ->
+                        markError(err.message)
+                    }
+                delay(250L)
+            }
+        }
     }
 
     fun clearScannerHistory() {
@@ -414,7 +437,7 @@ class UsbDashboardViewModel(
         }
     }
 
-    // --- SOUR APPLE (Ruta expuesta sin lógica en ESP32 actual) ---
+    // --- SOUR APPLE ---
     fun startSourApple() {
         _uiState.update {
             it.copy(
@@ -438,7 +461,7 @@ class UsbDashboardViewModel(
         }
     }
 
-    // --- SPOOFER (Ruta expuesta sin lógica en ESP32 actual) ---
+    // --- SPOOFER ---
     fun selectSpooferDevice(device: SpooferDeviceType) {
         val current = _uiState.value.spoofer
         _uiState.update { it.copy(spoofer = current.copy(deviceType = device)) }
@@ -497,18 +520,6 @@ class UsbDashboardViewModel(
             bleScanDevicesMap[device.address] = device
             val sorted = bleScanDevicesMap.values.sortedByDescending { it.rssi }
             _uiState.update { it.copy(bleScan = it.bleScan.copy(devices = sorted)) }
-            return
-        }
-
-        WifiScanParser.parseStateLine(line, _uiState.value.wifiScan)?.let { nextWifiScan ->
-            _uiState.update { it.copy(wifiScan = nextWifiScan) }
-            return
-        }
-
-        WifiScanParser.parseNetworkLine(line)?.let { net ->
-            wifiScanNetworksMap[net.bssid] = net
-            val sorted = wifiScanNetworksMap.values.sortedByDescending { it.rssi }
-            _uiState.update { it.copy(wifiScan = it.wifiScan.copy(networks = sorted)) }
             return
         }
 
@@ -577,20 +588,6 @@ class UsbDashboardViewModel(
         }
     }
 
-    private fun parseWifiJsonArray(rawJson: String): List<WifiScanNetworkUi> {
-        val entryRegex = Regex("""\{\s*"ssid"\s*:\s*"([^"]*)"\s*,\s*"rssi"\s*:\s*(-?\d+)\s*}""")
-        return entryRegex.findAll(rawJson).mapIndexed { idx, match ->
-            val ssid = match.groupValues[1].ifBlank { "<Oculta>" }
-            val rssi = match.groupValues[2].toIntOrNull() ?: -100
-            WifiScanNetworkUi(
-                ssid = ssid,
-                bssid = "WIFI_${idx}_$ssid",
-                rssi = rssi,
-                channel = 0
-            )
-        }.toList()
-    }
-
     private fun markConnected() {
         _uiState.update {
             it.copy(
@@ -613,6 +610,7 @@ class UsbDashboardViewModel(
 
     override fun onCleared() {
         analyzerPollJob?.cancel()
+        scannerPollJob?.cancel()
         httpClient.close()
         super.onCleared()
     }

@@ -31,9 +31,9 @@ enum class JammerPaLevel(val wireName: String, val label: String) {
 
 data class JammerUiState(
     val isActive: Boolean = false,
-    val channel: Int = 1,
+    val channel: Int = 0,                                 // ★ 0 = barrido completo (máxima cobertura)
     val dataRate: JammerDataRate = JammerDataRate.RATE_2M,
-    val paLevel: JammerPaLevel = JammerPaLevel.MAX
+    val paLevel: JammerPaLevel = JammerPaLevel.MAX        // ★ default PA_MAX
 )
 
 object JammerParser {
@@ -45,7 +45,7 @@ object JammerParser {
             "OFF", "INACTIVE" -> false
             else -> return null
         }
-        val channel = parts.getOrNull(3)?.trim()?.toIntOrNull()?.coerceIn(1, 14) ?: current.channel
+        val channel = parts.getOrNull(3)?.trim()?.toIntOrNull()?.coerceIn(0, 14) ?: current.channel
         val dataRate = JammerDataRate.entries.firstOrNull {
             it.wireName == parts.getOrNull(4)?.trim()
         } ?: current.dataRate
@@ -72,6 +72,11 @@ fun JammerPanel(
     onStop: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val channelLabel = if (state.channel == 0)
+        "Canal: AUTO — barrido completo 2–79 (máx. cobertura)"
+    else
+        "Canal WiFi: ${state.channel} (barrido ±8 nRF24)"
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -89,14 +94,14 @@ fun JammerPanel(
         )
 
         Text(
-            text = "Canal base: ${state.channel}",
+            text = channelLabel,
             style = MaterialTheme.typography.labelLarge
         )
         Slider(
             value = state.channel.toFloat(),
-            onValueChange = { onChannelChange(it.roundToInt().coerceIn(1, 14)) },
-            valueRange = 1f..14f,
-            steps = 12
+            onValueChange = { onChannelChange(it.roundToInt().coerceIn(0, 14)) },
+            valueRange = 0f..14f,
+            steps = 13
         )
 
         Text(
